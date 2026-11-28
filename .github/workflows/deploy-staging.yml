@@ -1,0 +1,89 @@
+# develop → SSH на VPS, git-sync и deploy/staging/deploy.sh
+name: deploy-staging
+
+on:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-staging
+  cancel-in-progress: false
+
+env:
+  DEPLOY_PATH: /opt/autoservice-staging
+  GIT_REMOTE: https://github.com/alfarius42/D-Prototype_AutoServise.git
+
+jobs:
+  require-staging-secrets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require SSH secrets
+        env:
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+        run: |
+          set -eu
+          for name in STAGING_SSH_KEY STAGING_HOST STAGING_USER; do
+            val=$(eval echo "\$$name")
+            if [ -z "$val" ]; then
+              echo "::error title=Missing secret::$name is empty"
+              exit 1
+            fi
+          done
+          if [ -z "${{ secrets.STAGING_SSH_HOST_KEY }}" ]; then
+            echo "::warning::STAGING_SSH_HOST_KEY empty — using ssh-keyscan"
+          fi
+
+  deploy:
+    needs: [require-staging-secrets]
+    runs-on: ubuntu-latest
+    environment: staging
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: develop
+
+      - name: Setup SSH
+        env:
+          STAGING_SSH_KEY: ${{ secrets.STAGING_SSH_KEY }}
+          STAGING_SSH_HOST_KEY: ${{ secrets.STAGING_SSH_HOST_KEY }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+        run: |
+          set -eu
+          mkdir -p ~/.ssh
+          printf '%s\n' "$STAGING_SSH_KEY" > ~/.ssh/staging_key
+          chmod 600 ~/.ssh/staging_key
+          if [ -n "$STAGING_SSH_HOST_KEY" ]; then
+            printf '%s\n' "$STAGING_SSH_HOST_KEY" >> ~/.ssh/known_hosts
+          else
+            ssh-keyscan -H "$STAGING_HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+          fi
+
+      - name: Rsync repository to server (private repo — без git clone на VPS)
+        env:
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/staging_key "${STAGING_USER}@${STAGING_HOST}" \
+            "mkdir -p ${{ env.DEPLOY_PATH }}/repo"
+          sudo apt-get update -qq && sudo apt-get install -y -qq rsync
+          rsync -az --delete --exclude '.git' \
+            -e "ssh -i ~/.ssh/staging_key -o StrictHostKeyChecking=yes" \
+            ./ "${STAGING_USER}@${STAGING_HOST}:${{ env.DEPLOY_PATH }}/repo/"
+
+      - name: Run remote deploy
+        env:
+          STAGING_USER: ${{ secrets.STAGING_USER }}
+          STAGING_HOST: ${{ secrets.STAGING_HOST }}
+        run: |
+          set -eu
+          ssh -i ~/.ssh/staging_key "${STAGING_USER}@${STAGING_HOST}" \
+            "chmod +x ${{ env.DEPLOY_PATH }}/repo/deploy/staging/deploy.sh && \
+             DEPLOY_PATH='${{ env.DEPLOY_PATH }}' \
+             GITHUB_SHA='${{ github.sha }}' \
+             ${{ env.DEPLOY_PATH }}/repo/deploy/staging/deploy.sh"
